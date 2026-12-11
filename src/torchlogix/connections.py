@@ -1,6 +1,7 @@
 from typing import Union
 from abc import ABC, abstractmethod
 import itertools
+import math
 
 import torch
 from torch.nn.common_types import _size_2_t, _size_3_t
@@ -36,6 +37,12 @@ def setup_connections(
     elif structure == "conv":
         if connections == "fixed":
             return FixedConvConnections(
+                lut_rank=lut_rank,
+                device=device,
+                **connections_kwargs
+            )
+        elif connections == "learnable":
+            return LearnableConv2dConnections(
                 lut_rank=lut_rank,
                 device=device,
                 **connections_kwargs
@@ -403,7 +410,12 @@ class FixedConvConnections(Connections):
 
     @property
     def indices(self):
-        return [getattr(self, f'_indices_L{i}') for i in range(self.tree_depth)]
+        return [self._leaf_indices()] + [
+            getattr(self, f'_indices_L{i}') for i in range(1, self.tree_depth)
+        ]
+
+    def _leaf_indices(self):
+        return self._indices_L0
 
     @indices.setter
     def indices(self, value):
@@ -653,6 +665,19 @@ class FixedConvConnections(Connections):
         return coords
 
 
+    def _window_offsets(self, device):
+        padded = [dim + 2 * self.padding for dim in self.in_dim]
+        assert all(rfs <= p for rfs, p in zip(self.receptive_field_size, padded)), (
+            f"Receptive field size {self.receptive_field_size} must fit within input "
+            f"dimensions {padded} after padding."
+        )
+        starts = [torch.arange(0, p - rfs + 1, self.stride, device=device)
+                  for p, rfs in zip(padded, self.receptive_field_size)]
+        spatial = torch.meshgrid(*starts, indexing="ij")
+        return torch.stack(
+            [axis.flatten() for axis in (*spatial, torch.zeros_like(spatial[0]))], dim=-1
+        )
+
     def _apply_sliding_window_tensor(self, tensor):
         """Apply sliding window offsets to receptive field tensor.
 
@@ -664,52 +689,10 @@ class FixedConvConnections(Connections):
             out: torch.Tensor of shape (lut_rank, num_kernels, num_positions, sample_size, 3),
                 with the sliding-window offsets applied.
         """
-        #h, w = self.in_dim
-        #h_k, w_k = self.receptive_field_size
-
-        # Account for padding
-        padded = [in_dim + 2 * self.padding for in_dim in self.in_dim]
-        #h_padded = h + 2 * self.padding
-        #w_padded = w + 2 * self.padding
-
-        assert all(rfs <= p for rfs, p in zip(self.receptive_field_size, padded)), (
-            f"Receptive field size {self.receptive_field_size} must fit within input "
-            f"dimensions {padded} after padding."
-        )
-
-        # Sliding positions
-        starts = [torch.arange(0, p - rcf + 1, self.stride, device=self.device) 
-                  for p, rcf in zip(padded, self.receptive_field_size)]
-        #h_starts = torch.arange(0, padded[0] - self.receptive_field_size[0] + 1, self.stride, device=self.device)
-        #w_starts = torch.arange(0, padded[1] - self.receptive_field_size[1] + 1, self.stride, device=self.device)
-
-        # Meshgrid for all receptive-field start positions
-        grid = torch.meshgrid(*starts, indexing="ij")
-        offsets = [g.flatten() for g in grid]
-        num_positions = [o.numel() for o in offsets]
-
-        # tensor: (L, K, S, 3) → (K, L, S, 3)
-        pairs_all = tensor.permute(1, 0, 2, 3)
-        # K, L, S, _ = pairs_all.shape
-
-        # Split h, w, c coordinates: (K, L, S)
-        base = [pairs_all[..., i] for i in range(len(offsets))]
-        #h_base = pairs_all[..., 0]
-        #w_base = pairs_all[..., 1]
-        c_base = pairs_all[..., -1]
-
-        # Add sliding-window offsets (broadcasted) → (K, P, L, S)
-        idx = [b.unsqueeze(1) + o.view(1, num_positions[0], 1, 1) 
-               for b, o in zip(base, offsets)]
-        c_idx = c_base.unsqueeze(1).expand(-1, num_positions[0], -1, -1)
-
-        # Combine back into indices: (K, P, L, S, 3)
-        all_indices = torch.stack([*idx, c_idx], dim=-1)
-
-        # Reorder so first axis is L: (L, K, P, S, 3)
-        out = all_indices.permute(2, 0, 1, 3, 4)
-
-        return out
+        # Some fixed callers supply unused coordinates between the spatial
+        # coordinates and the final channel. Retain the original interpretation.
+        local = torch.cat((tensor[..., :self.conv_dimension], tensor[..., -1:]), dim=-1)
+        return local.unsqueeze(2) + self._window_offsets(tensor.device)[None, None, :, None, :]
 
     def _get_indices_from_kernel_tensor(self, tensor):
         """Build index tensors for all tree levels."""
@@ -725,12 +708,94 @@ class FixedConvConnections(Connections):
     def forward(self, x, tree_level):
         if tree_level == 0:
             # unbind is used instead of * unpacking, which torch.compile cannot trace correctly
-            index_tensors = self.indices[0].unbind(-1)  # (h, w[, d], c) — each (L, K, P, S)
+            index_tensors = self._leaf_indices().unbind(-1)  # spatial coordinates, then channel
             c_idx = index_tensors[-1]
             spatial_idx = index_tensors[:-1]
             return x[(slice(None), c_idx) + spatial_idx]
         else:
-            return x[..., self.indices[tree_level]]
+            return x[..., getattr(self, f'_indices_L{tree_level}')]
+
+
+class LearnableConv2dConnections(FixedConvConnections):
+    """Learn one local candidate per leaf pin, shared across sliding windows."""
+
+    def __init__(self, *args, temperature=1.0, conv_dimension=2, **kwargs):
+        if conv_dimension != 2:
+            raise ValueError("Learnable convolution connections require Conv2D")
+        if not math.isfinite(temperature) or temperature <= 0:
+            raise ValueError("temperature must be finite and positive")
+        super().__init__(*args, conv_dimension=conv_dimension, **kwargs)
+        self.temperature = temperature
+        initial = self._indices_L0
+        del self._indices_L0
+        height, width = self.receptive_field_size
+        axes = [torch.arange(n, device=initial.device) for n in (height, width, self.channels)]
+        candidates = torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1).reshape(-1, 3)
+        self.register_buffer("_candidates", candidates, persistent=False)
+        self.register_buffer("_offsets", self._window_offsets(initial.device), persistent=False)
+        self.register_buffer("_export_indices", None, persistent=False)
+        self.connection_logits = torch.nn.Parameter(torch.empty(
+            self.lut_rank, self.num_kernels, self.lut_rank ** (self.tree_depth - 1),
+            len(candidates), device=initial.device,
+        ))
+        self._initialize_from_indices(initial)
+
+    @torch.no_grad()
+    def _initialize_from_indices(self, indices):
+        indices = indices.to(device=self.connection_logits.device)
+        row, col, channel = indices[:, :, 0].unbind(-1)
+        height, width = self.receptive_field_size
+        if not torch.all((0 <= row) & (row < height) & (0 <= col) & (col < width)
+                         & (0 <= channel) & (channel < self.channels)):
+            raise ValueError("Fixed leaf coordinates must be inside the receptive field")
+        local = indices[:, :, 0]
+        if not torch.equal(indices, local.unsqueeze(2) + self._offsets[None, None, :, None, :]):
+            raise ValueError("Fixed leaf wiring must be shared across windows")
+        chosen = (row * width + col) * self.channels + channel
+        self.connection_logits.zero_().scatter_(-1, chosen.unsqueeze(-1), 1.0)
+        if self.export_mode:
+            self._on_export_mode(True)
+
+    def initialize_from_fixed(self, fixed_connections):
+        """Set each saved leaf's logit to one and every other logit to zero."""
+        indices = fixed_connections.indices[0]
+        rank, kernels, leaves, _ = self.connection_logits.shape
+        if (fixed_connections.receptive_field_size != self.receptive_field_size
+                or fixed_connections.channels != self.channels
+                or indices.shape != (rank, kernels, len(self._offsets), leaves, 3)
+                or indices.dtype != torch.int64):
+            raise ValueError("Fixed leaf wiring does not match this convolution")
+        self._initialize_from_indices(indices)
+
+    @torch.no_grad()
+    def resolve_connections(self):
+        """Map each leaf's winning candidate to coordinates in the padded input."""
+        local = self._candidates[self.connection_logits.argmax(dim=-1)]
+        return local.unsqueeze(2) + self._offsets[None, None, :, None, :]
+
+    def _on_export_mode(self, enabled):
+        self._export_indices = self.resolve_connections() if enabled else None
+
+    def _leaf_indices(self):
+        return self._export_indices if self.export_mode else self.resolve_connections()
+
+    def forward(self, x, tree_level):
+        if tree_level != 0 or self.export_mode or not self.training:
+            return super().forward(x, tree_level)
+
+        height, width = self.receptive_field_size
+        # (batch, positions, candidates), with channels varying fastest.
+        windows = x.unfold(2, height, self.stride).unfold(3, width, self.stride)
+        patches = windows.permute(0, 2, 3, 4, 5, 1).flatten(1, 2).flatten(2)
+        logits = self.connection_logits.flatten(0, 2)
+        hard = patches.index_select(-1, logits.argmax(dim=-1))
+        probabilities = (logits / self.temperature).softmax(dim=-1)
+        soft = patches.to(dtype=probabilities.dtype) @ probabilities.T
+        if hard.is_floating_point():
+            soft = soft.to(dtype=hard.dtype)
+        selected = hard.detach() + (soft - soft.detach())
+        return selected.unflatten(-1, self.connection_logits.shape[:-1]).permute(0, 2, 3, 1, 4)
+
 
 class FixedConvTransposeConnections(FixedConvConnections):
     """Fixed connections for transposed convolutional logic layers.

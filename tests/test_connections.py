@@ -1,7 +1,8 @@
 import math
 import pytest
 import torch
-from torchlogix.layers import LogicDense
+from torchlogix import Circuit
+from torchlogix.layers import LogicConv2d, LogicDense
 from torchlogix.connections import LearnableDenseConnections, FixedConvConnections, FixedConvTransposeConnections
 from torch.nn.functional import softmax as softmax_torch
 from torch.fx.experimental.proxy_tensor import make_fx
@@ -432,3 +433,52 @@ def test_gate_weights_keep_exact_gradients_through_learnable_wiring():
     weights = torch.rand_like(model(x))
 
     assert_finite_difference_matches_autograd(model, x, weights)
+
+
+@pytest.mark.parametrize("stride,padding", [(1, 0), (2, 1)])
+def test_learnable_conv2d_preserves_wiring_and_exports_updates(stride, padding):
+    torch.manual_seed(42)
+    kwargs = dict(in_dim=(5, 4), channels=2, num_kernels=2, tree_depth=2,
+                  receptive_field_size=(3, 2), stride=stride, padding=padding,
+                  parametrization_kwargs={"forward_sampling": "hard", "weight_init": "random"})
+    fixed = LogicConv2d(**kwargs).eval()
+    learnable = LogicConv2d(**kwargs, connections="learnable")
+    wiring = learnable.connections
+    learnable.tree_weights.load_state_dict(fixed.tree_weights.state_dict())
+    wiring.initialize_from_fixed(fixed.connections)
+    torch.testing.assert_close(wiring.resolve_connections(), fixed.connections.indices[0])
+
+    x = torch.randint(0, 2, (16, 2, 5, 4)).float().requires_grad_()
+    torch.testing.assert_close(learnable(x), fixed(x), rtol=0, atol=0)
+    learnable(x).sum().backward()
+    assert wiring.connection_logits.grad.abs().sum() > 0
+    assert x.grad.abs().sum() > 0
+
+    # Trace once before rewiring to ensure the next export refreshes its cache.
+    learnable.set_export_mode(True)
+    with torch.no_grad():
+        wiring.connection_logits.zero_()
+        wiring.connection_logits[..., -1] = 4.0
+    resolved = wiring.resolve_connections()
+    expected = torch.tensor([
+        (row * stride + 2, col * stride + 1, 1)
+        for row in range(learnable.kernel_positions[0])
+        for col in range(learnable.kernel_positions[1])
+    ])
+    torch.testing.assert_close(resolved, expected[None, None, :, None, :].expand_as(resolved))
+
+    learnable.set_export_mode(False)
+    restored = LogicConv2d(**kwargs, connections="learnable").eval()
+    restored.load_state_dict(learnable.state_dict())
+    expected = learnable(x).detach().flatten(1)
+    for model in (learnable, restored):
+        circuit = Circuit.from_model(model, input_shape=(2, 5, 4))
+        torch.testing.assert_close(circuit(x.bool()).float(), expected, rtol=0, atol=0)
+
+
+def test_learnable_conv2d_rejects_inconsistent_warm_start():
+    fixed = LogicConv2d(4, num_kernels=1, tree_depth=1)
+    learnable = LogicConv2d(4, num_kernels=1, tree_depth=1, connections="learnable")
+    fixed.connections.indices[0][0, 0, -1, 0, 1] -= 1
+    with pytest.raises(ValueError, match="shared across windows"):
+        learnable.connections.initialize_from_fixed(fixed.connections)
